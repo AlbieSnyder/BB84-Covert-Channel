@@ -1,0 +1,64 @@
+"""
+Simulator backends. Every backend simulates one QKD session at a time and returns
+the same fields, so the analysis scripts do not depend on which simulator is used.
+
+    qber                fraction of compared key bits in error
+    error_locations     positions of those errors within the compared bits
+    compared_bits       number of bits the QBER was computed on
+    triggers            covert bits Bob received in this session
+    stream_length       announced positions the trigger ran over (for the trigger rate)
+    covert_bit_errors   covert bits Bob decoded differently from what Alice sent (expect 0)
+
+Backends
+--------
+legacy:    the original matrix-based simulator (65,536 qubits per session, QBER from
+           a quarter of the qubits used as check bits). Kept as a cross-check and to
+           reproduce earlier results.
+sequence:  SeQUeNCe's BB84 with realistic fiber physics (see sim_sequence.py).
+"""
+import random
+import numpy
+
+LEGACY_S_LENGTH = 65536
+TEST_MSG = [1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0]
+
+
+def legacy_session(k, covert, session_id, seed, qber, jitter):
+    import covert_noise_experiment
+    numpy.random.seed(seed)
+    random.seed(seed)
+    exp = covert_noise_experiment.covert_noise_experiment(
+        LEGACY_S_LENGTH, TEST_MSG, k, qber, jitter=jitter, session_id=session_id, covert=covert)
+    exp.execute()
+    triggers = exp.b0.actual_capacity if covert else 0
+    decode_ok = (not covert) or exp.b0.truncated or exp.b0.msg == TEST_MSG
+    return {
+        "qber": exp.calc_perc_error / 100.0,
+        "error_locations": list(exp.a0.error_locations),
+        "compared_bits": exp.a0.size_of_check_bits,
+        "triggers": triggers,
+        "stream_length": LEGACY_S_LENGTH,
+        "covert_bit_errors": 0 if decode_ok else 1,
+    }
+
+
+def sequence_session(k, covert, session_id, seed, qber, jitter, block, distance_km, convention):
+    import sim_sequence
+    return sim_sequence.run_session(k, covert, session_id, seed, block, qber, jitter, distance_km,
+                                    convention=convention, msg=TEST_MSG)
+
+
+def run_session(job):
+    """
+    Runs one session. `job` is a dict so it can be sent to worker processes:
+    {"backend", "k", "covert", "session_id", "seed", "qber", "jitter", plus for
+    sequence: "block", "distance_km", "convention"}.
+    """
+    if job["backend"] == "legacy":
+        return legacy_session(job["k"], job["covert"], job["session_id"], job["seed"],
+                              job["qber"], job["jitter"])
+    if job["backend"] == "sequence":
+        return sequence_session(job["k"], job["covert"], job["session_id"], job["seed"],
+                                job["qber"], job["jitter"], job["block"], job["distance_km"],
+                                job["convention"])
+    raise ValueError(f"unknown backend {job['backend']!r}")

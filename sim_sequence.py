@@ -1,0 +1,179 @@
+"""
+SeQUeNCe backend: the basis-misreporting covert channel inside SeQUeNCe's BB84.
+
+Only Alice's basis announcement (the BASIS_LIST message) is changed. The quantum
+layer (weak coherent pulse source, lossy fiber, polarization errors, detectors)
+is SeQUeNCe's. One call to run_session() simulates one QKD session, which here
+means one sifted key block of `block` bits.
+
+Announcement conventions
+------------------------
+"all":      Alice announces her basis for every pulse she sent (SeQUeNCe's
+            default). The trigger runs over every pulse, so the covert capacity
+            per pulse does not depend on channel loss.
+"detected": Bob first announces which pulses he detected, and bases are only
+            exchanged for those. The trigger runs over detected pulses only, so
+            capacity per pulse scales with the detection rate. SeQUeNCe sends the
+            whole basis list either way; this mode simply ignores undetected
+            positions, as if they had never been announced. Alice reads Bob's
+            detection pattern directly from his protocol object, standing in for
+            the detection announcement a real system would send.
+
+Requires: pip install sequence   (tested with SeQUeNCe 1.3.1)
+"""
+import random
+import numpy
+from sequence.kernel.timeline import Timeline
+from sequence.topology.node import QKDNode
+from sequence.components.optical_channel import QuantumChannel, ClassicalChannel
+from sequence.qkd.BB84 import BB84, BB84Message, BB84MsgType, pair_bb84_protocols
+
+import covert_channel
+
+PSK = "topsecret"
+
+
+class CovertBB84(BB84):
+    """
+    BB84 in which Alice, when covert is enabled, overwrites the announced basis
+    after each trigger with a covert bit (message bit XOR keystream); Bob reads
+    those bits back from the announcement. With covert disabled the protocol is
+    identical to SeQUeNCe's BB84, so both experiment arms run the same code.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # QKDNode routes a message by comparing the protocol's type with the message's
+        # (BB84); a subclass needs its protocol_type set explicitly to receive them.
+        self.protocol_type = BB84
+
+    def setup_covert(self, k, session_id, msg, covert, convention):
+        self.covert = covert
+        self.convention = convention
+        self.sm = covert_channel.CovertStateMachine(PSK, k, session_id)
+        self.msg = list(msg)
+        self.sent_bits = []        # Alice: covert plaintext bits, one list per batch
+        self.received_bits = []    # Bob: decoded covert bits, one list per batch
+        self.detection_log = []    # Bob: detection mask of each batch, in order
+        self.batches_announced = 0  # Alice
+        self.batches_processed = 0  # Bob
+        self.pulses_processed = 0   # Bob: pulses in batches he processed
+        self.detected_processed = 0  # Bob: detected pulses in batches he processed
+
+    def _stream(self, n_pulses, mask):
+        """Positions the trigger runs over in one batch, in order."""
+        if self.convention == "all":
+            return list(range(n_pulses))
+        return [i for i in range(n_pulses) if mask[i]]
+
+    def end_photon_pulse(self):
+        # Bob: record each new batch's detection pattern (needed for "detected")
+        before = len(self.bit_lists) if self.bit_lists is not None else 0
+        super().end_photon_pulse()
+        if self.bit_lists is not None and len(self.bit_lists) > before:
+            self.detection_log.append([b != -1 for b in self.bit_lists[-1]])
+
+    def received_message(self, src, msg):
+        live = self.working and self.owner.timeline.now() < self.end_run_times[0]
+
+        if live and self.covert and msg.msg_type is BB84MsgType.RECEIVED_QUBITS:
+            # Alice: announce bases, forcing the basis after each trigger to a covert bit
+            bases = list(self.basis_lists.pop(0))
+            mask = None
+            if self.convention == "detected":
+                mask = self.another.detection_log[self.batches_announced]
+            stream = self._stream(len(bases), mask)
+            sent = []
+            for j in range(len(stream) - 1):
+                if self.sm.feed(int(bases[stream[j]])):
+                    covert_index = sum(len(s) for s in self.sent_bits) + len(sent)
+                    plain = self.msg[covert_index] if covert_index < len(self.msg) else 0
+                    bases[stream[j + 1]] = plain ^ self.sm.next_keystream_bit()
+                    sent.append(plain)
+            self.sent_bits.append(sent)
+            self.batches_announced += 1
+            self.owner.send_message(self.another.owner.name,
+                                    BB84Message(BB84MsgType.BASIS_LIST, self.another.name, bases=bases))
+            return
+
+        if live and msg.msg_type is BB84MsgType.BASIS_LIST:
+            # Bob: record what he processes; when covert, decode the covert bits
+            mask = self.detection_log[self.batches_processed]
+            self.pulses_processed += len(msg.bases)
+            self.detected_processed += sum(mask)
+            if self.covert:
+                stream = self._stream(len(msg.bases), mask)
+                got = []
+                for j in range(len(stream) - 1):
+                    if self.sm.feed(int(msg.bases[stream[j]])):
+                        got.append(int(msg.bases[stream[j + 1]]) ^ self.sm.next_keystream_bit())
+                self.received_bits.append(got)
+            self.batches_processed += 1
+
+        super().received_message(src, msg)
+
+
+def run_session(k, covert, session_id, seed, block, qber, jitter, distance_km,
+                convention="all", attenuation_db_per_km=0.2, msg=()):
+    """
+    Simulates one QKD session producing one sifted key block of `block` bits.
+
+    qber:   target mean QBER from channel noise (fraction). Each session draws its
+            own error level uniformly from qber * (1 +/- jitter), set through the
+            fiber's polarization fidelity F = 1 - 2 * qber_session (a polarization
+            error randomizes the state, so it causes a bit error half the time).
+
+    Returns a dict with the session's QBER, error positions, trigger and pulse counts,
+    and a check that every covert bit Bob decoded matches what Alice sent.
+    """
+    numpy.random.seed(seed)        # SeQUeNCe draws bases and bits from numpy's global generator
+    random.seed(seed)
+    session_qber = qber * (1 + numpy.random.uniform(-jitter, jitter)) if qber > 0 else 0.0
+    fidelity = 1 - 2 * session_qber
+
+    tl = Timeline(1e12)
+    alice = QKDNode("alice", tl, stack_size=1)
+    bob = QKDNode("bob", tl, stack_size=1)
+    alice.set_seed(seed)
+    bob.set_seed(seed + 1)
+    for node in (alice, bob):
+        old = node.protocol_stack[0]
+        new = CovertBB84(node, old.name, old.ls_name, old.qsd_name, role=old.role)
+        node.protocol_stack[0] = new
+        node.protocols[node.protocols.index(old)] = new
+    pair_bb84_protocols(alice.protocol_stack[0], bob.protocol_stack[0])
+    a, b = alice.protocol_stack[0], bob.protocol_stack[0]
+    for p in (a, b):
+        p.setup_covert(k, session_id, msg, covert, convention)
+
+    distance = distance_km * 1000
+    for src, dst in [(alice, bob), (bob, alice)]:
+        QuantumChannel(f"qc_{src.name}", tl, distance=distance, attenuation=attenuation_db_per_km / 1000,
+                       polarization_fidelity=fidelity).set_ends(src, dst.name)
+        ClassicalChannel(f"cc_{src.name}", tl, distance=distance, delay=1e9).set_ends(src, dst.name)
+
+    tl.init()
+    a.push(block, 1)
+    tl.run()
+
+    # error positions within the key block (SeQUeNCe compares the full keys)
+    diff = bin(a.key ^ b.key)[2:].zfill(block)
+    error_locations = [i for i, c in enumerate(diff) if c == "1"]
+
+    # covert bits Bob decoded vs what Alice sent, over the batches Bob processed
+    sent = [x for batch in a.sent_bits[:b.batches_processed] for x in batch] if covert else []
+    got = [x for batch in b.received_bits for x in batch] if covert else []
+    covert_bit_errors = sum(x != y for x, y in zip(sent, got)) + abs(len(sent) - len(got))
+
+    stream = b.pulses_processed if convention == "all" else b.detected_processed
+    return {
+        "qber": a.error_rates[0],
+        "error_locations": error_locations,
+        "compared_bits": block,
+        "triggers": len(got),
+        "stream_length": stream,
+        "pulses": b.pulses_processed,
+        "detected": b.detected_processed,
+        "covert_bit_errors": covert_bit_errors,
+        "session_qber_target": session_qber,
+    }
