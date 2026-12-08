@@ -42,17 +42,19 @@ def legacy_session(k, covert, session_id, seed, qber, jitter):
     }
 
 
-def sequence_session(k, covert, session_id, seed, qber, jitter, block, distance_km, convention):
+def sequence_session(k, covert, session_id, seed, qber, jitter, block, distance_km, convention,
+                     physics=None):
     import sim_sequence
     return sim_sequence.run_session(k, covert, session_id, seed, block, qber, jitter, distance_km,
-                                    convention=convention, msg=TEST_MSG)
+                                    convention=convention, msg=TEST_MSG, **(physics or {}))
 
 
 def run_session(job):
     """
     Runs one session. `job` is a dict so it can be sent to worker processes:
     {"backend", "k", "covert", "session_id", "seed", "qber", "jitter", plus for
-    sequence: "block", "distance_km", "convention"}.
+    sequence: "block", "distance_km", "convention", and optionally "physics", a dict of
+    keyword arguments for sim_sequence.run_session such as {"preset": "gys"}}.
     """
     if job["backend"] == "legacy":
         return legacy_session(job["k"], job["covert"], job["session_id"], job["seed"],
@@ -60,5 +62,5 @@ def run_session(job):
     if job["backend"] == "sequence":
         return sequence_session(job["k"], job["covert"], job["session_id"], job["seed"],
                                 job["qber"], job["jitter"], job["block"], job["distance_km"],
-                                job["convention"])
+                                job["convention"], job.get("physics"))
     raise ValueError(f"unknown backend {job['backend']!r}")

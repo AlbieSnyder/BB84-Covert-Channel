@@ -19,6 +19,22 @@ Announcement conventions
             detection pattern directly from his protocol object, standing in for
             the detection announcement a real system would send.
 
+Physical parameters
+-------------------
+SeQUeNCe's own defaults (90% detector efficiency, no dark counts, mean photon
+number 0.1) are not realistic. PRESETS holds sets of values from the literature;
+any single value can still be overridden. "gys" is the Gobby-Yuan-Shields (2004)
+benchmark:
+
+    attenuation 0.21 dB/km, Bob's detection efficiency 4.5% (including his optics),
+    dark count probability 1.7e-6 per pulse, signal mean photon number 0.48,
+    misalignment error 3.3% (set through the noise level, see run_session)
+
+Dark counts are given per pulse, as papers report them. SeQUeNCe's detectors take
+a rate in counts per second and Bob assigns each detection to the pulse whose time
+slot (1 / pulse frequency wide) it falls in, so the per-detector rate is
+(per-pulse probability / 2 detectors) * pulse frequency.
+
 Requires: pip install sequence   (tested with SeQUeNCe 1.3.1)
 """
 import random
@@ -31,6 +47,14 @@ from sequence.qkd.BB84 import BB84, BB84Message, BB84MsgType, pair_bb84_protocol
 import covert_channel
 
 PSK = "topsecret"
+
+# Physical parameter sets. None means "keep SeQUeNCe's default".
+PRESETS = {
+    "default": {"attenuation_db_per_km": 0.2, "detector_efficiency": None,
+                "dark_count_per_pulse": None, "mean_photon_num": None},
+    "gys": {"attenuation_db_per_km": 0.21, "detector_efficiency": 0.045,
+            "dark_count_per_pulse": 1.7e-6, "mean_photon_num": 0.48},
+}
 
 
 class CovertBB84(BB84):
@@ -114,18 +138,30 @@ class CovertBB84(BB84):
 
 
 def run_session(k, covert, session_id, seed, block, qber, jitter, distance_km,
-                convention="all", attenuation_db_per_km=0.2, msg=()):
+                convention="all", msg=(), preset="default", attenuation_db_per_km=None,
+                detector_efficiency=None, dark_count_per_pulse=None, mean_photon_num=None):
     """
     Simulates one QKD session producing one sifted key block of `block` bits.
 
-    qber:   target mean QBER from channel noise (fraction). Each session draws its
-            own error level uniformly from qber * (1 +/- jitter), set through the
-            fiber's polarization fidelity F = 1 - 2 * qber_session (a polarization
-            error randomizes the state, so it causes a bit error half the time).
+    qber:   target mean QBER from misalignment/channel noise (fraction), e.g. 0.033
+            for GYS. Each session draws its own error level uniformly from
+            qber * (1 +/- jitter), set through the fiber's polarization fidelity
+            F = 1 - 2 * qber_session (a polarization error randomizes the state, so it
+            causes a bit error half the time). Dark counts add errors on top of this.
+    preset: name of a parameter set in PRESETS; the four keyword arguments after it
+            override single values from the preset.
 
     Returns a dict with the session's QBER, error positions, trigger and pulse counts,
     and a check that every covert bit Bob decoded matches what Alice sent.
     """
+    params = dict(PRESETS[preset])
+    for name, value in (("attenuation_db_per_km", attenuation_db_per_km),
+                        ("detector_efficiency", detector_efficiency),
+                        ("dark_count_per_pulse", dark_count_per_pulse),
+                        ("mean_photon_num", mean_photon_num)):
+        if value is not None:
+            params[name] = value
+
     numpy.random.seed(seed)        # SeQUeNCe draws bases and bits from numpy's global generator
     random.seed(seed)
     session_qber = qber * (1 + numpy.random.uniform(-jitter, jitter)) if qber > 0 else 0.0
@@ -142,13 +178,23 @@ def run_session(k, covert, session_id, seed, block, qber, jitter, distance_km,
         node.protocol_stack[0] = new
         node.protocols[node.protocols.index(old)] = new
     pair_bb84_protocols(alice.protocol_stack[0], bob.protocol_stack[0])
+
+    # physical parameters: Alice's source, Bob's two detectors
+    source = alice.components[alice.protocol_stack[0].ls_name]
+    if params["mean_photon_num"] is not None:
+        source.mean_photon_num = params["mean_photon_num"]
+    for detector in bob.components[bob.protocol_stack[0].qsd_name].detectors:
+        if params["detector_efficiency"] is not None:
+            detector.efficiency = params["detector_efficiency"]
+        if params["dark_count_per_pulse"] is not None:
+            detector.dark_count = params["dark_count_per_pulse"] / 2 * source.frequency
     a, b = alice.protocol_stack[0], bob.protocol_stack[0]
     for p in (a, b):
         p.setup_covert(k, session_id, msg, covert, convention)
 
     distance = distance_km * 1000
     for src, dst in [(alice, bob), (bob, alice)]:
-        QuantumChannel(f"qc_{src.name}", tl, distance=distance, attenuation=attenuation_db_per_km / 1000,
+        QuantumChannel(f"qc_{src.name}", tl, distance=distance, attenuation=params["attenuation_db_per_km"] / 1000,
                        polarization_fidelity=fidelity).set_ends(src, dst.name)
         ClassicalChannel(f"cc_{src.name}", tl, distance=distance, delay=1e9).set_ends(src, dst.name)
 
@@ -176,4 +222,5 @@ def run_session(k, covert, session_id, seed, block, qber, jitter, distance_km,
         "detected": b.detected_processed,
         "covert_bit_errors": covert_bit_errors,
         "session_qber_target": session_qber,
+        "params": params,
     }

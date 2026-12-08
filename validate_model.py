@@ -54,10 +54,18 @@ Usage
     python validate_model.py [sessions] [--jitter=0.25] [--k=4-11] [--noise=0,0.03]
         [--backend=legacy|sequence] [--block=4096] [--distance=10]
         [--convention=all|detected] [--workers=4]
+        [--preset=default|gys] [--efficiency=0.045] [--dark-count=1.7e-6]
+        [--mu=0.48] [--attenuation=0.21]
 
 sessions defaults to 500 per arm per (k, noise) setting. --block, --distance and
 --convention apply to the sequence backend only. --workers runs sessions in
 parallel processes (SeQUeNCe sessions take a few seconds each).
+
+Physical parameters (sequence backend): --preset picks a set from
+sim_sequence.PRESETS ("gys" = the Gobby-Yuan-Shields benchmark); --efficiency
+(Bob's detection efficiency), --dark-count (dark count probability per pulse),
+--mu (signal mean photon number) and --attenuation (dB/km) override single values.
+--noise then sets the misalignment error, e.g. --noise=0.033 for GYS.
 """
 import sys
 import warnings
@@ -172,7 +180,10 @@ def empirical_sessions(base, cov, rng, informed):
 def parse_args(argv):
     sessions, jitter = 500, 0.25
     k_values, noise_values = list(range(4, 12)), [0.0, 0.03]
-    settings = {"backend": "legacy", "block": 4096, "distance_km": 10.0, "convention": "all"}
+    settings = {"backend": "legacy", "block": 4096, "distance_km": 10.0, "convention": "all",
+                "physics": {"preset": "default"}}
+    physics_flags = {"--efficiency=": "detector_efficiency", "--dark-count=": "dark_count_per_pulse",
+                     "--mu=": "mean_photon_num", "--attenuation=": "attenuation_db_per_km"}
     workers = 1
     for a in argv:
         if a.startswith("--backend="):
@@ -183,6 +194,11 @@ def parse_args(argv):
             settings["distance_km"] = float(a.split("=", 1)[1])
         elif a.startswith("--convention="):
             settings["convention"] = a.split("=", 1)[1]
+        elif a.startswith("--preset="):
+            settings["physics"]["preset"] = a.split("=", 1)[1]
+        elif any(a.startswith(flag) for flag in physics_flags):
+            flag = next(f for f in physics_flags if a.startswith(f))
+            settings["physics"][physics_flags[flag]] = float(a.split("=", 1)[1])
         elif a.startswith("--workers="):
             workers = int(a.split("=", 1)[1])
         elif a.startswith("--jitter="):
