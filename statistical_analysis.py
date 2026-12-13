@@ -1,12 +1,28 @@
-import baseline_noise_experiment as baseline_experiment
-import covert_noise_experiment as covert_experiment
+"""
+Detectability analysis of the covert channel: QBER test plus the per-session
+error-pattern tests, run on any simulator backend (see backends.py).
+
+Usage
+-----
+    python statistical_analysis.py <k> <sessions> [repeats]
+    python statistical_analysis.py <k_start> <k_end> <sessions> [repeats]
+
+Options (same meaning as in validate_model.py):
+    --noise=0.03  --jitter=0.25  --backend=legacy|sequence  --block=4096
+    --distance=10  --convention=all|detected  --workers=4
+    --preset=default|gys  --efficiency=  --dark-count=  --mu=  --attenuation=
+"""
 import scipy
+import scipy.stats
 import numpy
 import os
 import json
 import datetime
 import sys
-import random
+import zlib
+import concurrent.futures
+
+import backends
 
 class Tee:
     """Writes everything to both the console and a log file."""
@@ -72,9 +88,13 @@ def session_pattern_pvalues(error_locations, check_bits):
     p_position = scipy.stats.kstest(positions, "uniform").pvalue
 
     observed = _gap_ks_distance(locs[None, :].astype(float), check_bits)[0]
-    # Null sessions: the same number of errors placed uniformly without replacement
-    null = numpy.argpartition(numpy.random.random((SPACING_NULL_DRAWS, check_bits)), errors, axis=1)[:, :errors]
-    null = numpy.sort(null, axis=1).astype(float)
+    # Null sessions: the same number of errors placed uniformly without replacement.
+    # A generator seeded from numpy's global state keeps runs reproducible, and its
+    # choice() samples positions without building a check_bits-wide array, so this
+    # also works for 10^6-bit key blocks.
+    gen = numpy.random.default_rng(numpy.random.randint(2**31))
+    null = numpy.sort(numpy.array([gen.choice(check_bits, errors, replace=False)
+                                   for _ in range(SPACING_NULL_DRAWS)]), axis=1).astype(float)
     null_d = _gap_ks_distance(null, check_bits)
     p_spacing = (1 + numpy.sum(null_d >= observed)) / (SPACING_NULL_DRAWS + 1)
     return p_position, p_spacing
@@ -105,65 +125,69 @@ def inter_error_analysis(baseline_inter_errors, covert_inter_errors, k):
     print(f"Median baseline distance: {str(numpy.median(baseline_inter_errors))}, Median covert distances: {str(numpy.median(covert_inter_errors))}")
     print(f"  p-value={result.pvalue:.6f} {'DETECTABLE' if result.pvalue < 0.05 else 'UNDETECTABLE'}")
 
-def test(k, experiment_count=1000, out_dir="Data", jitter=0.25, rep=1):
-    #Global Parameters
-    error_rate = 0.03
-    s_length = 65536
+def run_and_test(job):
+    """
+    Runs one session on its backend and computes its error-pattern p-values in the
+    same worker process. Returns only what the analysis needs. The pattern test draws
+    from numpy's global generator, which the backend has just seeded for this session,
+    so every session's result is reproducible.
+    """
+    r = backends.run_session(job)
+    locs = r["error_locations"]
+    return {"qber_pct": 100 * r["qber"],
+            "triggers": r["triggers"],
+            "covert_bit_errors": r["covert_bit_errors"],
+            "pattern_p": session_pattern_pvalues(locs, r["compared_bits"]),
+            "gaps": numpy.diff(numpy.sort(numpy.asarray(locs))).tolist() if len(locs) > 1 else []}
 
-    #Baseline Parameters
-    baseline_QBERs = []
-    baseline_inter_errors = []
 
-    #Covert parameters
-    test_msg = [1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0]
-    test_trigger_length = k
-    covert_QBERs = []
-    covert_inter_errors = []
-    covert_actual_capacities = []
-    # Per-session error-pattern p-values (corrected inter-error test)
-    baseline_pattern_p = []
-    covert_pattern_p = []
+def run_arm(covert, k, noise, sessions, tag, base_seed, settings, pool):
+    arm = "c" if covert else "b"
+    jobs = []
+    for i in range(sessions):
+        session_id = f"{tag}{arm}s{i}"
+        seed = (base_seed + zlib.crc32(session_id.encode())) % 2**32
+        jobs.append(dict(settings, k=k, covert=covert, session_id=session_id, seed=seed, qber=noise))
+    return list(pool.map(run_and_test, jobs, chunksize=4)) if pool else [run_and_test(j) for j in jobs]
 
-    # Check once per k, before running sessions
-    preamble_len = (s_length // 2**k).bit_length()
-    expected_capacity = s_length / (2**k + k - 1)
-    needed = preamble_len + len(test_msg)
-    if needed > expected_capacity - 3 * numpy.sqrt(expected_capacity):
-        print(f"Note: k={k} message needs {needed} bits but expected capacity is "
-              f"{expected_capacity:.1f}; it may be truncated (does not affect QBER statistics).")
 
-    for i in range(experiment_count):
-        c_exp = covert_experiment.covert_noise_experiment(s_length, test_msg, test_trigger_length, error_rate, jitter=jitter, session_id=f"r{rep}s{i}")
-        c_exp.execute()
-        covert_QBERs.append(c_exp.calc_perc_error)
-        covert_inter_errors.extend(c_exp.a0.inter_error_distances)
-        covert_actual_capacities.append(c_exp.b0.actual_capacity)
-        pv = session_pattern_pvalues(c_exp.a0.error_locations, c_exp.a0.size_of_check_bits)
-        if pv is not None:
-            covert_pattern_p.append(pv)
-        b_exp = baseline_experiment.variable_noisy_qkd_experiment(s_length, error_rate, jitter=jitter)
-        b_exp.execute()
-        baseline_QBERs.append(b_exp.calc_perc_error)
-        baseline_inter_errors.extend(b_exp.a0.inter_error_distances)
-        pv = session_pattern_pvalues(b_exp.a0.error_locations, b_exp.a0.size_of_check_bits)
-        if pv is not None:
-            baseline_pattern_p.append(pv)
+def test(k, sessions, out_dir, noise, settings, base_seed, rep, pool):
+    tag = f"r{rep}k{k}"
+    if settings["backend"] == "legacy":
+        # the legacy simulator encodes a fixed-length message; warn if it will not fit
+        s_length, msg_len = backends.LEGACY_S_LENGTH, len(backends.TEST_MSG)
+        preamble_len = (s_length // 2**k).bit_length()
+        expected_capacity = s_length / (2**k + k - 1)
+        if preamble_len + msg_len > expected_capacity - 3 * numpy.sqrt(expected_capacity):
+            print(f"Note: k={k} message needs {preamble_len + msg_len} bits but expected capacity is "
+                  f"{expected_capacity:.1f}; it may be truncated (does not affect QBER statistics).")
 
-        if i % 250 == 0:
-             print(i)
+    cov = run_arm(True, k, noise, sessions, tag, base_seed, settings, pool)
+    base = run_arm(False, k, noise, sessions, tag, base_seed, settings, pool)
 
-    QBER_detectability_analysis(baseline_QBERs, covert_QBERs, test_trigger_length)
+    covert_QBERs = [x["qber_pct"] for x in cov]
+    baseline_QBERs = [x["qber_pct"] for x in base]
+    covert_actual_capacities = [x["triggers"] for x in cov]
+    covert_pattern_p = [x["pattern_p"] for x in cov if x["pattern_p"] is not None]
+    baseline_pattern_p = [x["pattern_p"] for x in base if x["pattern_p"] is not None]
+    covert_inter_errors = [g for x in cov for g in x["gaps"]]
+    baseline_inter_errors = [g for x in base for g in x["gaps"]]
+    covert_bit_errors = sum(x["covert_bit_errors"] for x in cov)
+
+    QBER_detectability_analysis(baseline_QBERs, covert_QBERs, k)
     print(f"\nError-pattern analysis for k={k} (per session, conditioned on error count):")
     base_pattern = pattern_analysis(baseline_pattern_p, "baseline")
     cov_pattern = pattern_analysis(covert_pattern_p, "covert")
 
-    print(f"Average Baseline QBER for k={k}: {str(numpy.mean(baseline_QBERs))}% \n")
-    print(f"Average Covert QBER for k={k}: {str(numpy.mean(covert_QBERs))}% \n")
-    print(f"For k={k}: {str(scipy.stats.ks_2samp(baseline_QBERs, covert_QBERs))} \n")
-    print(f"Expected Covert Capacity for k={k} = {s_length / (2**k + k - 1)}")
-    print(f"Actual Covert Capacity for k={k} = {str(numpy.mean(covert_actual_capacities))}")
+    print(f"Average Baseline QBER for k={k}: {numpy.mean(baseline_QBERs)}%")
+    print(f"Average Covert QBER for k={k}: {numpy.mean(covert_QBERs)}%")
+    print(f"For k={k}: {scipy.stats.ks_2samp(baseline_QBERs, covert_QBERs)}")
+    print(f"Average covert capacity for k={k}: {numpy.mean(covert_actual_capacities)} bits per session")
+    if covert_bit_errors:
+        print(f"WARNING: {covert_bit_errors} covert bits decoded wrongly for k={k}")
     numpy.save(os.path.join(out_dir, f"baseline_qbers_k{k}.npy"), baseline_QBERs)
     numpy.save(os.path.join(out_dir, f"covert_qbers_k{k}.npy"), covert_QBERs)
+    # gaps between errors within each session; only for the legacy pooled test / v1 figures
     numpy.save(os.path.join(out_dir, f"baseline_inter_error_distances_k{k}.npy"), baseline_inter_errors)
     numpy.save(os.path.join(out_dir, f"covert_inter_error_distances_k{k}.npy"), covert_inter_errors)
     numpy.save(os.path.join(out_dir, f"covert_actual_capacity_k{k}.npy"), covert_actual_capacities)
@@ -171,7 +195,7 @@ def test(k, experiment_count=1000, out_dir="Data", jitter=0.25, rep=1):
     numpy.save(os.path.join(out_dir, f"covert_pattern_pvalues_k{k}.npy"), numpy.array(covert_pattern_p))
     return {
     "k": k,
-    "jitter": jitter,
+    "jitter": settings["jitter"],
     "gap": numpy.mean(covert_QBERs) - numpy.mean(baseline_QBERs),
     "qber_p": scipy.stats.ks_2samp(baseline_QBERs, covert_QBERs).pvalue,
     "position_p_baseline": base_pattern["position"],
@@ -210,17 +234,7 @@ def summarise(results, k_values, run_dir):
               f"{numpy.mean(cp < 0.05):>21.0%} {numpy.mean(bp < 0.05):>23.0%}")
 
 def main():
-    # Usage:
-    # python statistical_analysis.py <k> <sessions> [repeats]
-    # python statistical_analysis.py <k_start> <k_end> <sessions> [repeats]
-    # Optional: --jitter=<half-width>  (default 0.25)
-    jitter = 0.25
-    raw = []
-    for a in sys.argv[1:]:
-        if a.startswith("--jitter="):
-            jitter = float(a.split("=", 1)[1])
-        else:
-            raw.append(a)
+    settings, workers, noise, raw = backends.parse_backend_args(sys.argv[1:])
     args = [int(a) for a in raw]
     if len(args) in (2, 3) and (len(args) == 2 or args[1] >= 10):
         # single k: <k> <sessions> [repeats]
@@ -230,35 +244,37 @@ def main():
         k_values, sessions = list(range(args[0], args[1] + 1)), args[2]
         repeats = args[3] if len(args) == 4 else 1
     else:
-        sys.exit("Usage: <k> <sessions> [repeats]  or  <k_start> <k_end> <sessions> [repeats] [--jitter=0.25]")
+        sys.exit("Usage: <k> <sessions> [repeats]  or  <k_start> <k_end> <sessions> [repeats]  [options]")
 
     run_dir = make_run_dir()
     base_seed = int(datetime.datetime.now().timestamp())
 
     with open(os.path.join(run_dir, "params.json"), "w") as f:
         json.dump({"k_values": k_values, "sessions": sessions, "repeats": repeats,
-                   "s_length": 65536, "error_rate": 0.03, "jitter": jitter, "base_seed": base_seed,
+                   "noise": noise, "settings": settings, "workers": workers, "base_seed": base_seed,
                    "argv": sys.argv}, f, indent=2)
 
     log_file = open(os.path.join(run_dir, "log.txt"), "w")
     original_stdout = sys.stdout
     sys.stdout = Tee(original_stdout, log_file)
+    pool = concurrent.futures.ProcessPoolExecutor(workers) if workers > 1 else None
     results = []
     try:
         print(f"Run folder: {run_dir}")
         for rep in range(1, repeats + 1):
             seed = base_seed + rep
-            numpy.random.seed(seed)
-            random.seed(seed)
             rep_dir = os.path.join(run_dir, f"rep_{rep:02d}")
             os.makedirs(rep_dir)
             print(f"\n===== Repeat {rep}/{repeats} (seed {seed}) =====")
             for k in k_values:
-                r = test(k, sessions, out_dir=rep_dir, jitter=jitter, rep=rep)
+                r = test(k, sessions, rep_dir, noise, settings, seed, rep, pool)
                 r["rep"], r["seed"] = rep, seed
                 results.append(r)
+        print("\n===== Summary across repeats =====")
         summarise(results, k_values, run_dir)
     finally:
+        if pool:
+            pool.shutdown()
         sys.stdout = original_stdout
         log_file.close()
 

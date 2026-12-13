@@ -64,3 +64,45 @@ def run_session(job):
                                 job["qber"], job["jitter"], job["block"], job["distance_km"],
                                 job["convention"], job.get("physics"))
     raise ValueError(f"unknown backend {job['backend']!r}")
+
+
+def parse_backend_args(argv):
+    """
+    Reads the simulator options shared by the analysis scripts and returns
+    (settings, workers, noise, remaining_args). Options:
+        --noise=0.03  --jitter=0.25  --backend=legacy|sequence  --block=4096
+        --distance=10  --convention=all|detected  --workers=1
+        --preset=default|gys  --efficiency=  --dark-count=  --mu=  --attenuation=
+    """
+    noise, jitter, workers = 0.03, 0.25, 1
+    settings = {"backend": "legacy", "block": 4096, "distance_km": 10.0, "convention": "all",
+                "physics": {"preset": "default"}}
+    physics_flags = {"--efficiency": "detector_efficiency", "--dark-count": "dark_count_per_pulse",
+                     "--mu": "mean_photon_num", "--attenuation": "attenuation_db_per_km"}
+    rest = []
+    for a in argv:
+        key, _, val = a.partition("=")
+        if key == "--noise":
+            noise = float(val)
+        elif key == "--jitter":
+            jitter = float(val)
+        elif key == "--backend":
+            settings["backend"] = val
+        elif key == "--block":
+            settings["block"] = int(val)
+        elif key == "--distance":
+            settings["distance_km"] = float(val)
+        elif key == "--convention":
+            settings["convention"] = val
+        elif key == "--workers":
+            workers = int(val)
+        elif key == "--preset":
+            settings["physics"]["preset"] = val
+        elif key in physics_flags:
+            settings["physics"][physics_flags[key]] = float(val)
+        else:
+            rest.append(a)
+    settings["jitter"] = jitter
+    if settings["backend"] == "legacy":   # sequence-only settings do not apply
+        settings = {"backend": "legacy", "jitter": jitter}
+    return settings, workers, noise, rest
