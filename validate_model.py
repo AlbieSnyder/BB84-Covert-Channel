@@ -237,7 +237,7 @@ def main():
                    "noise_values": noise_values, "settings": settings, "workers": workers, "seed": seed,
                    "alpha": ALPHA, "power": POWER, "power_draws": POWER_DRAWS,
                    "bootstrap_draws": BOOTSTRAP_DRAWS, "grid_points": GRID_POINTS,
-                   "argv": sys.argv}, f, indent=2)
+                   "argv": sys.argv, **backends.code_version()}, f, indent=2)
 
     rows = []
     for noise in noise_values:

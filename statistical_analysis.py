@@ -252,7 +252,7 @@ def main():
     with open(os.path.join(run_dir, "params.json"), "w") as f:
         json.dump({"k_values": k_values, "sessions": sessions, "repeats": repeats,
                    "noise": noise, "settings": settings, "workers": workers, "base_seed": base_seed,
-                   "argv": sys.argv}, f, indent=2)
+                   "argv": sys.argv, **backends.code_version()}, f, indent=2)
 
     log_file = open(os.path.join(run_dir, "log.txt"), "w")
     original_stdout = sys.stdout

@@ -22,6 +22,18 @@ import numpy
 LEGACY_S_LENGTH = 65536
 TEST_MSG = [1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0]
 
+def code_version():
+    """The git commit the code is running from, and whether there are uncommitted changes."""
+    import subprocess
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
+                                text=True, check=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                                    capture_output=True, text=True, check=True).stdout.strip())
+        return {"git_commit": commit, "uncommitted_changes": dirty}
+    except (OSError, subprocess.CalledProcessError):
+        return {"git_commit": None, "uncommitted_changes": None}
+
 
 def legacy_session(k, covert, session_id, seed, qber, jitter):
     import covert_noise_experiment
