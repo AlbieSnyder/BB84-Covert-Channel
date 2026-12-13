@@ -35,8 +35,8 @@ Covert bits before the informed warden detects the channel = n_informed * C. Sin
 is proportional to delta and n to 1 / delta^2, this grows like sqrt(n): the
 square-root law of covert communication.
 
-Note: SeQUeNCe processes whole batches of pulses, so its measured pulses per block
-run somewhat higher than 2B / Q; the formula gives the ideal value.
+With the classical channel's delay set from the fiber length (as in sim_sequence.py),
+SeQUeNCe's measured pulses per block agree with 2B / Q to within about 1%.
 
 Usage
 -----

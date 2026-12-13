@@ -91,11 +91,32 @@ class CovertBB84(BB84):
         return [i for i in range(n_pulses) if mask[i]]
 
     def end_photon_pulse(self):
-        # Bob: record each new batch's detection pattern (needed for "detected")
+        # Bob: record each new batch's detection pattern (needed for "detected").
+        # Slots beyond Bob's measurement-basis list do not count (see _trim_extra_slot).
         before = len(self.bit_lists) if self.bit_lists is not None else 0
         super().end_photon_pulse()
         if self.bit_lists is not None and len(self.bit_lists) > before:
-            self.detection_log.append([b != -1 for b in self.bit_lists[-1]])
+            n_measured = int(self.light_time * self.ls_freq)
+            self.detection_log.append([b != -1 and i < n_measured
+                                       for i, b in enumerate(self.bit_lists[-1])])
+
+    def _trim_extra_slot(self):
+        """
+        Works around an off-by-one in SeQUeNCe 1.3.1 (still present on its GitHub
+        main branch in December 2026). Alice's batch and Bob's detection list have
+        round(light_time * frequency) slots, but Bob's measurement-basis list has
+        int(light_time * frequency). When that product's fractional part is 0.5 or more
+        (e.g. 2,048-bit keys with mean photon number 0.48: 4,266.67 slots), round()
+        and int() differ by one and Bob's list is one slot short,
+        and a click in that last, partial slot (almost always a dark count) makes
+        BB84.received_message index past the end of it and crash. The slot has no
+        measurement basis, so it is treated as not detected. Batches without such a
+        click are unaffected, so results from runs that completed are unchanged.
+        """
+        n_measured = len(self.basis_lists[0])
+        bits = self.bit_lists[0]
+        if len(bits) > n_measured and any(b != -1 for b in bits[n_measured:]):
+            self.bit_lists[0] = list(bits[:n_measured]) + [-1] * (len(bits) - n_measured)
 
     def received_message(self, src, msg):
         live = self.working and self.owner.timeline.now() < self.end_run_times[0]
@@ -121,6 +142,7 @@ class CovertBB84(BB84):
             return
 
         if live and msg.msg_type is BB84MsgType.BASIS_LIST:
+            self._trim_extra_slot()
             # Bob: record what he processes; when covert, decode the covert bits
             mask = self.detection_log[self.batches_processed]
             self.pulses_processed += len(msg.bases)
@@ -196,7 +218,10 @@ def run_session(k, covert, session_id, seed, block, qber, jitter, distance_km,
     for src, dst in [(alice, bob), (bob, alice)]:
         QuantumChannel(f"qc_{src.name}", tl, distance=distance, attenuation=params["attenuation_db_per_km"] / 1000,
                        polarization_fidelity=fidelity).set_ends(src, dst.name)
-        ClassicalChannel(f"cc_{src.name}", tl, distance=distance, delay=1e9).set_ends(src, dst.name)
+        # no explicit delay: SeQUeNCe derives it from the distance and the speed of light in
+        # fiber, as on a real link. (An artificial 1 ms delay, used in SeQUeNCe's examples,
+        # left extra batches in flight and inflated the pulses per key block by about 25%.)
+        ClassicalChannel(f"cc_{src.name}", tl, distance=distance).set_ends(src, dst.name)
 
     tl.init()
     a.push(block, 1)
